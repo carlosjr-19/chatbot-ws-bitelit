@@ -2,13 +2,20 @@
 Backend del bot: recibe el webhook de Chatwoot cuando llega un mensaje de
 WhatsApp, le pide una respuesta a Claude, y la publica de vuelta en Chatwoot.
 
-Para activarlo: Chatwoot > Settings > Integrations > Webhooks > Add
+Chatwoot firma cada webhook con HMAC-SHA256 usando el "Secret" que se ve al
+crear/editar el webhook, y lo manda en el header X-Chatwoot-Signature junto
+con X-Chatwoot-Timestamp. Validamos esa firma antes de procesar nada.
+
+Para activarlo: Chatwoot > Settings > Integraciones > Webhooks > Add
   URL: https://tu-backend.up.railway.app/webhook/chatwoot
   Eventos: message_created
 """
+import hashlib
+import hmac
+import json
 import logging
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 
 from .chatwoot_client import get_conversation_messages, send_message
 from .claude_client import generate_reply
@@ -25,9 +32,28 @@ async def health():
     return {"status": "ok"}
 
 
+def _verify_signature(raw_body: bytes, timestamp: str, signature: str) -> bool:
+    if not (timestamp and signature and signature.startswith("sha256=")):
+        return False
+    expected = hmac.new(
+        settings.CHATWOOT_WEBHOOK_SECRET.encode(),
+        f"{timestamp}.{raw_body.decode()}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(f"sha256={expected}", signature)
+
+
 @app.post("/webhook/chatwoot")
 async def chatwoot_webhook(request: Request):
-    payload = await request.json()
+    raw_body = await request.body()
+
+    if settings.CHATWOOT_WEBHOOK_SECRET:
+        signature = request.headers.get("x-chatwoot-signature", "")
+        timestamp = request.headers.get("x-chatwoot-timestamp", "")
+        if not _verify_signature(raw_body, timestamp, signature):
+            raise HTTPException(status_code=401, detail="invalid signature")
+
+    payload = json.loads(raw_body)
 
     if payload.get("event") != "message_created":
         return {"skipped": "not message_created"}
@@ -40,8 +66,6 @@ async def chatwoot_webhook(request: Request):
     if message_type != "incoming" or is_private or not conversation_id:
         return {"skipped": "not an incoming customer message"}
 
-    # Si configuraste CHATWOOT_INBOX_ID, ignoramos mensajes de cualquier
-    # otro inbox (ej. un inbox de Website que tengas en la misma cuenta).
     if settings.CHATWOOT_INBOX_ID:
         inbox_id = str(
             payload.get("inbox", {}).get("id")
@@ -51,7 +75,6 @@ async def chatwoot_webhook(request: Request):
         if inbox_id != str(settings.CHATWOOT_INBOX_ID):
             return {"skipped": f"inbox {inbox_id} != {settings.CHATWOOT_INBOX_ID}"}
 
-    # Si una asesora ya está atendiendo el chat manualmente, el bot se calla.
     labels = conversation.get("labels", [])
     if settings.BOT_PAUSE_LABEL in labels:
         logger.info("Bot pausado en conversación %s, no respondo", conversation_id)
@@ -81,6 +104,6 @@ def _to_claude_history(chatwoot_messages: list[dict]) -> list[dict]:
         content = (m.get("content") or "").strip()
         if not content:
             continue
-        role = "assistant" if m.get("message_type") == 1 else "user"  # 1 = outgoing
+        role = "assistant" if m.get("message_type") == 1 else "user"
         history.append({"role": role, "content": content})
     return history
