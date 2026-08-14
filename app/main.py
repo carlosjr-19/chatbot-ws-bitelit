@@ -43,6 +43,11 @@ def _verify_signature(raw_body: bytes, timestamp: str, signature: str) -> bool:
     return hmac.compare_digest(f"sha256={expected}", signature)
 
 
+def _skip(reason: str) -> dict:
+    logger.info("SKIP: %s", reason)
+    return {"skipped": reason}
+
+
 @app.post("/webhook/chatwoot")
 async def chatwoot_webhook(request: Request):
     raw_body = await request.body()
@@ -51,12 +56,14 @@ async def chatwoot_webhook(request: Request):
         signature = request.headers.get("x-chatwoot-signature", "")
         timestamp = request.headers.get("x-chatwoot-timestamp", "")
         if not _verify_signature(raw_body, timestamp, signature):
+            logger.warning("Firma de webhook inválida")
             raise HTTPException(status_code=401, detail="invalid signature")
 
     payload = json.loads(raw_body)
+    logger.info("Webhook recibido: event=%s", payload.get("event"))
 
     if payload.get("event") != "message_created":
-        return {"skipped": "not message_created"}
+        return _skip(f"event={payload.get('event')}")
 
     message_type = payload.get("message_type")
     is_private = payload.get("private", False)
@@ -64,7 +71,7 @@ async def chatwoot_webhook(request: Request):
     conversation_id = conversation.get("id")
 
     if message_type != "incoming" or is_private or not conversation_id:
-        return {"skipped": "not an incoming customer message"}
+        return _skip(f"message_type={message_type} private={is_private} conv_id={conversation_id}")
 
     if settings.CHATWOOT_INBOX_ID:
         inbox_id = str(
@@ -73,24 +80,26 @@ async def chatwoot_webhook(request: Request):
             or ""
         )
         if inbox_id != str(settings.CHATWOOT_INBOX_ID):
-            return {"skipped": f"inbox {inbox_id} != {settings.CHATWOOT_INBOX_ID}"}
+            return _skip(f"inbox {inbox_id!r} != CHATWOOT_INBOX_ID {settings.CHATWOOT_INBOX_ID!r}")
 
     labels = conversation.get("labels", [])
     if settings.BOT_PAUSE_LABEL in labels:
-        logger.info("Bot pausado en conversación %s, no respondo", conversation_id)
-        return {"skipped": "bot paused for this conversation"}
+        return _skip("bot paused for this conversation")
 
     user_message = payload.get("content", "")
     if not user_message:
-        return {"skipped": "empty content"}
+        return _skip("empty content")
 
     try:
         recent = await get_conversation_messages(conversation_id, limit=10)
         history = _to_claude_history(recent)
 
+        logger.info("Pidiendo respuesta a Claude para conversación %s", conversation_id)
         reply = await generate_reply(history, user_message)
+        logger.info("Respuesta de Claude: %r", reply)
         if reply:
             await send_message(conversation_id, reply)
+            logger.info("Respuesta enviada a Chatwoot")
     except Exception:
         logger.exception("Error generando/enviando respuesta para conversación %s", conversation_id)
         return {"error": "internal"}
